@@ -1,0 +1,49 @@
+name: health
+
+# Reads /health on each payd host every 15 minutes. A failed run mails the person who
+# created this workflow: GitHub's own notice for a failed scheduled run.
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: health
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: ${{ matrix.host }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [payd.sh, app.payd.sh, testnet.payd.sh]
+    steps:
+      - name: Read /health
+        env:
+          HOST: ${{ matrix.host }}
+        run: |
+          set -uo pipefail
+          if ! body=$(curl -fsS --retry 2 --retry-delay 20 --retry-all-errors --max-time 20 "https://${HOST}/health"); then
+            echo "::error title=${HOST} is down::${HOST} did not answer /health"
+            exit 1
+          fi
+          echo "$body" | jq .
+          fail=0
+          check() {
+            if ! echo "$body" | jq -e "$1" > /dev/null; then
+              echo "::error title=${HOST}::$2"
+              fail=1
+            fi
+          }
+          check '.ok == true' "ok is not true"
+          check '.chain.watching == true' "the chain watch is off"
+          check '.chain.stale == false' "the chain watch is stale"
+          check '(.chain.sweptSecondsAgo // 0) < 1800' "no chain pass for 30 minutes"
+          check '((.rates.paused // []) | length) == 0' "a coin is paused: $(echo "$body" | jq -c '.rates.paused')"
+          exit $fail
