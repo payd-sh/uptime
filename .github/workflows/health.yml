@@ -1,50 +1,156 @@
 name: health
+run-name: ${{ inputs.chain && 'every 15 minutes' || 'by hand' }}
 
-# Reads /health on each payd host every 15 minutes. A failed run mails the person who
-# created this workflow: GitHub's own notice for a failed scheduled run.
+# Reads /health on each payd host. GitHub drops most runs of a schedule, so these runs start
+# each other: one with `chain` reads at once, waits 15 minutes and starts the next.
+# restart.yml starts the first one, and starts them again if they stop.
 on:
-  schedule:
-    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
+    inputs:
+      chain:
+        description: Keep going, one run every 15 minutes
+        type: boolean
+        default: false
 
-permissions:
-  contents: read
+permissions: {}
 
+# One chain only. A second run with `chain` waits for the first, and GitHub drops it when that
+# one starts its own next run. A run by hand is on its own.
 concurrency:
-  group: health
+  group: health-${{ inputs.chain && 'chain' || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   check:
     name: ${{ matrix.host }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    permissions:
+      issues: write
     strategy:
       fail-fast: false
       matrix:
         host: [payd.sh, app.payd.sh, testnet.payd.sh]
+    env:
+      HOST: ${{ matrix.host }}
     steps:
+      # Two readings, because payd calls its chain watch stale until its first pass is done. On
+      # one reading, a restart or a deploy would raise an alarm.
       - name: Read /health
-        env:
-          HOST: ${{ matrix.host }}
+        id: read
         run: |
           set -uo pipefail
-          if ! body=$(curl -fsS --retry 2 --retry-delay 20 --retry-all-errors --max-time 20 "https://${HOST}/health"); then
-            echo "::error title=${HOST} is down::${HOST} did not answer /health"
-            exit 1
-          fi
-          echo "$body" | jq .
-          fail=0
           check() {
-            if ! echo "$body" | jq -e "$1" > /dev/null; then
-              echo "::error title=${HOST}::$2"
-              fail=1
+            if ! jq -e "$1" <<< "$body" > /dev/null; then
+              problems+=("$2")
             fi
           }
-          check '.ok == true' "ok is not true"
-          check '.chain.watching == true' "the chain watch is off"
-          check '.chain.stale == false' "the chain watch is stale"
-          check '(.chain.sweptSecondsAgo // 0) < 1800' "no chain pass for 30 minutes"
-          check '((.chain.unreachable // []) | length) == 0' "too few sources answer, so no payment settles by itself on: $(echo "$body" | jq -c '.chain.unreachable')"
-          check '((.rates.paused // []) | length) == 0' "a coin is paused: $(echo "$body" | jq -c '.rates.paused')"
-          exit $fail
+          for reading in 1 2; do
+            problems=()
+            if ! body=$(curl -fsS --retry 2 --retry-delay 20 --retry-all-errors --max-time 20 "https://${HOST}/health"); then
+              problems+=("${HOST} did not answer /health")
+            elif ! jq -e 'type == "object"' <<< "$body" > /dev/null 2>&1; then
+              problems+=("/health did not answer with a JSON object")
+            else
+              jq . <<< "$body"
+              check '.ok == true' "ok is not true"
+              check '.chain.watching == true' "the chain watch is off"
+              check '.chain.stale == false' "the chain watch is stale"
+              check '(.chain.sweptSecondsAgo // 0) < 1800' "no chain pass for 30 minutes"
+              check '((.chain.unreachable // []) | length) == 0' "too few sources answer, so no payment settles by itself on: $(jq -c '.chain.unreachable' <<< "$body")"
+              check '((.rates.paused // []) | length) == 0' "a coin is paused: $(jq -c '.rates.paused' <<< "$body")"
+            fi
+            if [ "${#problems[@]}" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$reading" -eq 1 ]; then
+              printf 'First reading: %s\n' "${problems[@]}"
+              echo "Reading again in 4 minutes."
+              sleep 240
+            fi
+          done
+          printf "::error title=${HOST}::%s\n" "${problems[@]}"
+          printf -- '- %s\n' "${problems[@]}" > "$RUNNER_TEMP/problems"
+          exit 1
+
+      # GitHub mails nobody about a run that its own token started, so the alarm is an issue:
+      # one for each host, opened when it fails, commented on when the reason changes, closed
+      # when it passes.
+      - name: Open or close the issue
+        if: ${{ !cancelled() && inputs.chain }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          OUTCOME: ${{ steps.read.outcome }}
+          ALARM: xenial
+        run: |
+          set -euo pipefail
+          title="${HOST} fails its health check"
+          # Anybody can open an issue here. Only one that this workflow opened counts.
+          issue=$(gh api "repos/${REPO}/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" |
+            jq -c --arg title "$title" '[.[] | select(.title == $title)] | first // {}')
+          number=$(jq -r '.number // empty' <<< "$issue")
+
+          if [ "$OUTCOME" = success ]; then
+            if [ -n "$number" ]; then
+              gh issue close "$number" -R "$REPO" --comment "${HOST} passes again: ${RUN}"
+            fi
+            exit 0
+          fi
+
+          problems=$(cat "$RUNNER_TEMP/problems" 2> /dev/null || echo "- the check itself broke")
+          printf '%s\n\nSeen in %s\n' "$problems" "$RUN" > "$RUNNER_TEMP/body"
+          if [ -z "$number" ]; then
+            gh issue create -R "$REPO" --title "$title" --assignee "$ALARM" --body-file "$RUNNER_TEMP/body"
+            exit 0
+          fi
+          known=$(jq -r '.body // ""' <<< "$issue" | tr -d '\r')
+          if [ "${known%%$'\n\n'*}" != "$problems" ]; then
+            gh issue comment "$number" -R "$REPO" --body-file "$RUNNER_TEMP/body"
+            gh issue edit "$number" -R "$REPO" --body-file "$RUNNER_TEMP/body"
+          fi
+
+  # The environment's wait timer holds this job for 15 minutes without a runner.
+  next:
+    name: start the next run
+    if: ${{ inputs.chain }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: write
+    environment:
+      name: every-15-minutes
+      deployment: false
+    steps:
+      - name: Start the next run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          # GitHub makes a missing environment by itself, without a wait timer. The runs would
+          # then start each other without a pause, so whatever is left of the 15 minutes is
+          # waited out here.
+          now=$(date +%s)
+          started=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}" --jq '.run_started_at | fromdate') || started=""
+          if ! [[ "$started" =~ ^[0-9]+$ ]]; then
+            started=$now
+          fi
+          left=$((900 - (now - started)))
+          if [ "$left" -gt 60 ]; then
+            echo "::warning title=every-15-minutes::the environment's wait timer did not hold this job for 15 minutes"
+          fi
+          if [ "$left" -gt 0 ]; then
+            sleep "$left"
+          fi
+          for pause in 0 10 30 60 120; do
+            sleep "$pause"
+            if gh workflow run health.yml -R "$REPO" --ref "$REF" -f chain=true; then
+              exit 0
+            fi
+          done
+          echo "::error title=The runs have stopped::GitHub did not start the next one"
+          exit 1

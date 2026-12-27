@@ -1,0 +1,37 @@
+name: restart
+
+# Starts the health runs when none is going: the first time, and after a GitHub fault stopped
+# them. GitHub runs this schedule hours late, so it is only the way back.
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: restart
+  cancel-in-progress: false
+
+jobs:
+  restart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start the runs if none is going
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          going=$(gh run list -R "$REPO" -w health.yml -L 50 --json status,displayTitle \
+            --jq '[.[] | select(.displayTitle == "every 15 minutes" and .status != "completed")] | length')
+          if [ "$going" -gt 0 ]; then
+            echo "The health runs are going."
+            exit 0
+          fi
+          echo "::notice title=Restarted::no health run was going"
+          gh workflow run health.yml -R "$REPO" --ref "$REF" -f chain=true
