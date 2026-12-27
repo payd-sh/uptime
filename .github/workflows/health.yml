@@ -45,5 +45,6 @@ jobs:
           check '.chain.watching == true' "the chain watch is off"
           check '.chain.stale == false' "the chain watch is stale"
           check '(.chain.sweptSecondsAgo // 0) < 1800' "no chain pass for 30 minutes"
+          check '((.chain.unreachable // []) | length) == 0' "too few sources answer, so no payment settles by itself on: $(echo "$body" | jq -c '.chain.unreachable')"
           check '((.rates.paused // []) | length) == 0' "a coin is paused: $(echo "$body" | jq -c '.rates.paused')"
           exit $fail
