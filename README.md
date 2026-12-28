@@ -20,8 +20,8 @@ host passes. GitHub mails that person each time, if their notification settings 
 
 ## The timing
 
-Each run reads at once, waits 15 minutes and starts the next run, so two readings are a
-little over 15 minutes apart.
+Each run reads at once, waits 15 minutes and starts the next run. In an hour's test on 28
+December 2026, two readings of a host were 15 minutes to 15 and a half apart.
 
 GitHub's own schedule is not used for this. Asked for every 15 minutes, it ran 81 times
 between 30 November and 27 December 2026: 6.5 hours apart in the median, 26 hours at

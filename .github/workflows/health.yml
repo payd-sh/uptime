@@ -14,8 +14,9 @@ on:
 
 permissions: {}
 
-# One run with `chain` at a time. A second one waits until the first has ended, so a spare run
-# never adds a reading: they take turns, 15 minutes each. A run by hand is on its own.
+# One run with `chain` at a time. A second one waits until the first has ended, then GitHub
+# starts it or drops it for a newer one. Either way there is one reading every 15 minutes. A
+# run by hand is on its own.
 concurrency:
   group: health-${{ inputs.chain && 'chain' || github.run_id }}
   cancel-in-progress: false
