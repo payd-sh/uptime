@@ -16,6 +16,8 @@ gh() {
     return
   fi
   [ "$ANSWER" != broken ] || return 1
+  # A run's own start time is no use: it can have waited behind another run since then.
+  [ "$1" != api ] || [ "$2" = repos/o/r/actions/runs/1/jobs ] || return 1
   while [ "$1" != --jq ]; do shift; done
   jq -r "$2" <<< "$ANSWER"
 }
@@ -41,8 +43,8 @@ expect() {
   verdict "$1" "$problem" "$out"
 }
 
-# ago <seconds>: a run that started so long ago.
-ago() { jq -nc --argjson s "$1" '{run_started_at: (now - $s | floor | todate)}'; }
+# ago <seconds>: a run whose first job was made so long ago, and another a little later.
+ago() { jq -nc --argjson s "$1" '{jobs: [$s - 3, $s | {created_at: (now - . | floor | todate)}]}'; }
 # run <title> <status>: the list of health runs.
 run() { jq -nc --arg t "$1" --arg s "$2" '[{displayTitle: "every 15 minutes", status: "completed"}, {displayTitle: $t, status: $s}]'; }
 

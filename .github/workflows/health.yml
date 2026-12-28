@@ -14,8 +14,8 @@ on:
 
 permissions: {}
 
-# One chain only. A second run with `chain` waits for the first, and GitHub drops it when that
-# one starts its own next run. A run by hand is on its own.
+# One run with `chain` at a time. A second one waits until the first has ended, so a spare run
+# never adds a reading: they take turns, 15 minutes each. A run by hand is on its own.
 concurrency:
   group: health-${{ inputs.chain && 'chain' || github.run_id }}
   cancel-in-progress: false
@@ -133,9 +133,10 @@ jobs:
           set -uo pipefail
           # GitHub makes a missing environment by itself, without a wait timer. The runs would
           # then start each other without a pause, so whatever is left of the 15 minutes is
-          # waited out here.
+          # waited out here. They count from when this run's jobs were made, because the run
+          # itself can be older: it may have waited for another one to end.
           now=$(date +%s)
-          started=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}" --jq '.run_started_at | fromdate') || started=""
+          started=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs" --jq '[.jobs[].created_at | fromdate] | min') || started=""
           if ! [[ "$started" =~ ^[0-9]+$ ]]; then
             started=$now
           fi
